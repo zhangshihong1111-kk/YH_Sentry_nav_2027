@@ -15,6 +15,7 @@
 #include <osqp/osqp.h>
 #include <std_msgs/msg/int16_multi_array.hpp>
 #include <std_msgs/msg/int16.hpp>  // 添加Int16消息类型头文件
+#include <std_msgs/msg/bool.hpp>   // 发布人工停止锁存状态
 
 
 class GoGoGoNode : public rclcpp::Node
@@ -103,6 +104,8 @@ public:
         
         // 创建目标点发布器（发布到 /goal_pose 话题）
         goal_publisher_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("/goal_pose", 10);
+        // 发布人工停止锁存状态（供监控节点/RViz 显示）
+        stop_state_publisher_ = this->create_publisher<std_msgs::msg::Bool>("/manual_stop_latched", 10);
 
         // 在节点启动时初始化变换
         initializeOdomToMapTransform();
@@ -388,6 +391,13 @@ private:
 
         // 记录最近一次航向，供停止指令立即发送零速度使用
         last_yaw_ = yaw;
+
+        // 发布人工停止锁存状态（每个里程计回调更新一次）
+        {
+            std_msgs::msg::Bool stop_msg;
+            stop_msg.data = manual_stop_latched_;
+            stop_state_publisher_->publish(stop_msg);
+        }
 
         // 人工停止锁存或任务完成：持续发布零速度并不再执行MPC
         // （人工停止与到达目标是两个独立状态，前者只能由明确的新任务授权解除）
@@ -997,6 +1007,8 @@ private:
     rclcpp::Publisher<std_msgs::msg::Int16MultiArray>::SharedPtr mpc_velocity_publisher_;
     // 目标点发布器
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goal_publisher_;
+    // 人工停止锁存状态发布器
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr stop_state_publisher_;
 
 };
 

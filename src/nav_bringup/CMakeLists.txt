@@ -15,8 +15,13 @@ find_package(navigation2 REQUIRED)
 install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
-install(DIRECTORY rviz 
+install(DIRECTORY rviz
   DESTINATION share/${PROJECT_NAME}
+)
+# 安装 RViz 监控节点脚本
+install(PROGRAMS scripts/rviz_monitor.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME rviz_monitor
 )
 
 if(BUILD_TESTING)

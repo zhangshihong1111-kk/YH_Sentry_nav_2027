@@ -1,7 +1,8 @@
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
@@ -50,13 +51,23 @@ def generate_launch_description():
         ])
     )
     
-    # 启动RViz2节点，使用指定的rviz配置文件
+    # 启动RViz2节点，使用指定的rviz配置文件（可通过 rviz:=false 关闭）
+    use_rviz = LaunchConfiguration('rviz')
     rviz_node = Node(
         package='rviz2',
         executable='rviz2',
         name='rviz2',
         output='screen',
-        arguments=['-d', PathJoinSubstitution([FindPackageShare('nav_bringup'), 'rviz', '1.rviz'])]
+        arguments=['-d', PathJoinSubstitution([FindPackageShare('nav_bringup'), 'rviz', '1.rviz'])],
+        condition=IfCondition(use_rviz)
+    )
+
+    # 实时监控节点：把速度/停止锁存状态转成 RViz Marker 显示
+    rviz_monitor = Node(
+        package='nav_bringup',
+        executable='rviz_monitor',
+        name='rviz_monitor',
+        output='screen',
     )
 
     # odom_point -> map_point（odom原点在map下的坐标，记录的是map->odom的坐标系变换）
@@ -84,10 +95,13 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument('rviz', default_value='true',
+                              description='是否启动 RViz2 实时显示（true/false）'),
         livox_launch,
         small_point_lio_launch,
         path_planning_launch,
         go_go_go_launch,  # 添加go_go_go节点
         static_odom_to_map,
+        rviz_monitor,
         rviz_node
     ])

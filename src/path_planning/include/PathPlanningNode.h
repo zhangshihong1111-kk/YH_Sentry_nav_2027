@@ -38,8 +38,12 @@ private:
     void goalCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
     // 规划路径，主要
     void planPath(const MapNode& start, const MapNode& goal);
-    // 发布路径，使用 Eigen::Vector2d 格式来包含二维位置 
+    // 发布路径，使用 Eigen::Vector2d 格式来包含二维位置
     void publishPath(const std::vector<Eigen::Vector2d>& path);
+    // 发布 A* 简化关键点（栅格->米）
+    void publishAStarKeyPoints(const std::vector<MapNode>& key_points);
+    // 发布当前目标点 Marker（map 坐标系，单位米）
+    void publishGoalMarker(double x_m, double y_m);
     // 发布轨迹，使用 TrajOpt::Sample 格式来包含位置/速度/时间
     void publishTraj(const std::vector<TrajOpt::Sample>& path);
     // 发布局部栅格地图
@@ -70,6 +74,10 @@ private:
  
     // 路径的发布器
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_publisher_;
+    // A* 简化关键点发布器（与优化后轨迹区分显示）
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr astar_path_publisher_;
+    // 当前目标点 Marker 发布器
+    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr goal_marker_publisher_;
     // 地图的发布器
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr map_publisher_;
     // 走廊的发布器

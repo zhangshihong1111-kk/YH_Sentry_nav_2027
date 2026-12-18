@@ -11,6 +11,34 @@
 #include <tf2/LinearMath/Quaternion.hpp>  // 添加用于创建四元数的头文件
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>  // 添加tf2转换头文件
 
+namespace {
+// 用多边形顶点判断点是否在凸多边形内（与顶点绕向无关，不依赖 A/b 半平面符号约定）
+bool pointInConvexPolygon(const std::vector<Eigen::Vector2d>& poly,
+                          const Eigen::Vector2d& p,
+                          double eps = 1e-6)
+{
+    if (poly.size() < 3) {
+        return false;
+    }
+    double sign = 0.0;
+    for (size_t i = 0; i < poly.size(); ++i) {
+        const Eigen::Vector2d& a = poly[i];
+        const Eigen::Vector2d& b = poly[(i + 1) % poly.size()];
+        const double cross = (b.x() - a.x()) * (p.y() - a.y())
+                           - (b.y() - a.y()) * (p.x() - a.x());
+        if (std::abs(cross) < eps) {
+            continue;
+        }
+        if (sign == 0.0) {
+            sign = cross;
+        } else if (sign * cross < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
+
 PathPlanningNode::PathPlanningNode() : Node("path_planning_node") {
     this->declare_parameter<double>("odom_to_map_x");
     this->declare_parameter<double>("odom_to_map_y");
@@ -65,6 +93,10 @@ PathPlanningNode::PathPlanningNode() : Node("path_planning_node") {
     
     // 发布路径话题
     path_publisher_ = this->create_publisher<nav_msgs::msg::Path>("/planned_path", 10);
+    // 发布 A* 简化关键点（供 RViz 对比观察）
+    astar_path_publisher_ = this->create_publisher<nav_msgs::msg::Path>("/astar_key_points", 10);
+    // 发布当前目标点 Marker
+    goal_marker_publisher_ = this->create_publisher<visualization_msgs::msg::Marker>("/goal_marker", 10);
  
     // 发布栅格地图话题
     map_publisher_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>("/obstacle_grid_map", 10);
@@ -360,7 +392,10 @@ void PathPlanningNode::goalCallback(const geometry_msgs::msg::PoseStamped::Share
     double goal_map_x = goal.x / resolution;
     double goal_map_y = goal.y / resolution;
 
-    RCLCPP_INFO(this->get_logger(), "New goal received (grid): (%f, %f), (m): (%f, %f)", 
+    // 发布目标点 Marker 供 RViz 观察
+    publishGoalMarker(goal_map_x, goal_map_y);
+
+    RCLCPP_INFO(this->get_logger(), "New goal received (grid): (%f, %f), (m): (%f, %f)",
                goal.x, goal.y, goal_map_x, goal_map_y);
 
     RCLCPP_DEBUG(this->get_logger(), "Current start (grid): (%f, %f)", current_position_.x, current_position_.y);
@@ -434,12 +469,16 @@ void PathPlanningNode::planPath(const MapNode& start, const MapNode& goal) {
         // 发布安全走廊可视化
         publishCorridors(corridors);
 
+        // 发布 A* 简化关键点（蓝色路径），便于在 RViz 与优化轨迹对比
+        publishAStarKeyPoints(simplified_path);
+
         // 组装轨迹优化的起点状态：优先使用最新里程计（连续位置 + 当前速度），
         // 使新轨迹承接机器人正在执行的旧轨迹运动状态
         Eigen::Vector2d init_pos(sx, sy);
         Eigen::Vector2d init_vel = Eigen::Vector2d::Zero();
         const double kOdomTimeoutSec = 0.2;
-        if (has_odom_ && (this->now() - last_odom_time_).seconds() < kOdomTimeoutSec) {
+        bool odom_fresh = has_odom_ && (this->now() - last_odom_time_).seconds() < kOdomTimeoutSec;
+        if (odom_fresh) {
             init_pos = current_pos_grid_;
             init_vel = current_vel_grid_;
         } else {
@@ -448,13 +487,36 @@ void PathPlanningNode::planPath(const MapNode& start, const MapNode& goal) {
         }
 
         // 起点必须位于首个安全走廊内，否则回退到路径首点并清零速度，避免位置与速度不匹配
-        if (!corridors.front().contains(init_pos)) {
+        bool corridor_fallback = false;
+        bool inside_first_corridor = false;
+        if (!corridors.empty()) {
+            const auto& first_corridor = corridors.front();
+            if (!first_corridor.vertices.empty()) {
+                inside_first_corridor =
+                    pointInConvexPolygon(first_corridor.vertices, init_pos);
+            } else {
+                inside_first_corridor = first_corridor.contains(init_pos);
+            }
+        }
+        if (!inside_first_corridor) {
             RCLCPP_WARN(this->get_logger(),
                         "Initial point (%.2f, %.2f) outside first corridor, fallback to path start (%.2f, %.2f)",
                         init_pos.x(), init_pos.y(), path.front().x(), path.front().y());
             init_pos = path.front();
             init_vel = Eigen::Vector2d::Zero();
+            corridor_fallback = true;
         }
+
+        // 打印本次规划起点状态（米、m/s），便于实车日志核验问题 2 的修复效果
+        const double init_pos_err_m =
+            (init_pos - Eigen::Vector2d(sx, sy)).norm() / resolution;
+        RCLCPP_INFO(this->get_logger(),
+                    "Plan start state: pos=(%.3f, %.3f) m, vel=(%.3f, %.3f) m/s (%.3f m/s), "
+                    "odom_fresh=%d, corridor_fallback=%d, grid_start_vs_odom=%.3f m",
+                    init_pos.x() / resolution, init_pos.y() / resolution,
+                    init_vel.x() / resolution, init_vel.y() / resolution,
+                    init_vel.norm() / resolution,
+                    (int)odom_fresh, (int)corridor_fallback, init_pos_err_m);
 
         const double max_vel_grid = max_linear_speed_ * resolution;  // m/s -> 栅格/s
         auto traj = trajopt->Planning(path, corridors, init_pos, init_vel, max_vel_grid);
@@ -472,6 +534,11 @@ void PathPlanningNode::planPath(const MapNode& start, const MapNode& goal) {
         empty_path->header.stamp = this->now();
         empty_path->header.frame_id = "map";
         path_publisher_->publish(std::move(empty_path));
+        // 清空 A* 关键点显示
+        auto empty_astar = std::make_unique<nav_msgs::msg::Path>();
+        empty_astar->header.stamp = this->now();
+        empty_astar->header.frame_id = "map";
+        astar_path_publisher_->publish(std::move(empty_astar));
     
         // 清空轨迹
         auto empty_traj = std::make_unique<trajectory_msgs::msg::MultiDOFJointTrajectory>();
@@ -507,6 +574,48 @@ void PathPlanningNode::planPath(const MapNode& start, const MapNode& goal) {
 }
 
 
+
+// 发布 A* 简化关键点（栅格坐标 -> 米）
+void PathPlanningNode::publishAStarKeyPoints(const std::vector<MapNode>& key_points) {
+    auto path_msg = std::make_unique<nav_msgs::msg::Path>();
+    path_msg->header.stamp = this->now();
+    path_msg->header.frame_id = "map";
+
+    for (const auto& node : key_points) {
+        geometry_msgs::msg::PoseStamped pose;
+        pose.header = path_msg->header;
+        pose.pose.position.x = node.x / resolution;
+        pose.pose.position.y = node.y / resolution;
+        pose.pose.position.z = 0.0;
+        pose.pose.orientation.w = 1.0;
+        path_msg->poses.push_back(pose);
+    }
+
+    astar_path_publisher_->publish(std::move(path_msg));
+}
+
+// 发布当前目标点 Marker（单位：米，map 坐标系）
+void PathPlanningNode::publishGoalMarker(double x_m, double y_m) {
+    visualization_msgs::msg::Marker marker;
+    marker.header.stamp = this->now();
+    marker.header.frame_id = "map";
+    marker.ns = "goal";
+    marker.id = 0;
+    marker.type = visualization_msgs::msg::Marker::SPHERE;
+    marker.action = visualization_msgs::msg::Marker::ADD;
+    marker.pose.position.x = x_m;
+    marker.pose.position.y = y_m;
+    marker.pose.position.z = 0.15;
+    marker.pose.orientation.w = 1.0;
+    marker.scale.x = 0.25;
+    marker.scale.y = 0.25;
+    marker.scale.z = 0.25;
+    marker.color.r = 1.0f;
+    marker.color.g = 0.5f;
+    marker.color.b = 0.0f;
+    marker.color.a = 1.0f;
+    goal_marker_publisher_->publish(std::move(marker));
+}
 
 // 发布路径
 void PathPlanningNode::publishPath(const std::vector<Eigen::Vector2d>& path) {

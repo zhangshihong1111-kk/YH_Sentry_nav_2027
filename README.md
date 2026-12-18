@@ -204,9 +204,25 @@ colcon build
 
 ### 3. 启动
 
-**完整导航系统：**
+**一键启动（推荐，自动检测 ROS 发行版、增量编译并启动导航 + RViz 实时显示）：**
 
 ```bash
+cd YH_Sentry_nav_2027
+git pull
+./scripts/run_car.sh
+```
+
+脚本参数：
+
+```bash
+./scripts/run_car.sh --no-build      # 跳过编译直接启动
+./scripts/run_car.sh rviz:=false     # 不启动 RViz
+```
+
+**手动启动完整导航系统：**
+
+```bash
+source /opt/ros/humble/setup.bash     # 按实际 ROS2 发行版
 source install/setup.bash
 ros2 launch nav_bringup start.launch.py
 ```
@@ -214,26 +230,26 @@ ros2 launch nav_bringup start.launch.py
 ### 4. 发送导航指令（测试）
 
 ```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+
 # 回补给点
-ros2 topic pub /target_number std_msgs/msg/Int16 "data: 1"
+ros2 topic pub --once /target_number std_msgs/msg/Int16 "{data: 1}"
 
 # 前往打符点
-ros2 topic pub /target_number std_msgs/msg/Int16 "data: 2"
+ros2 topic pub --once /target_number std_msgs/msg/Int16 "{data: 2}"
 
 # 前往左巡逻点
-ros2 topic pub /target_number std_msgs/msg/Int16 "data: 3"
+ros2 topic pub --once /target_number std_msgs/msg/Int16 "{data: 3}"
 
 # 前往右巡逻点
-ros2 topic pub /target_number std_msgs/msg/Int16 "data: 4"
-
-# 前往右巡逻点
-ros2 topic pub /target_number std_msgs/msg/Int16 "data: 4"
+ros2 topic pub --once /target_number std_msgs/msg/Int16 "{data: 4}"
 
 # 前往回防点
-ros2 topic pub /target_number std_msgs/msg/Int16 "data: 5"
+ros2 topic pub --once /target_number std_msgs/msg/Int16 "{data: 5}"
 
-# 暂停移动
-ros2 topic pub /target_number std_msgs/msg/Int16 "data: 0"
+# 暂停移动（人工停止锁存，需新任务指令或新目标才能恢复）
+ros2 topic pub --once /target_number std_msgs/msg/Int16 "{data: 0}"
 ```
 
 也可以通过 RViz2 的 `2D Goal Pose` 工具点击地图发送自定义目标点。
