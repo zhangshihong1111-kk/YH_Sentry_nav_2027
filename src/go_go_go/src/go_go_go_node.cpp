@@ -92,7 +92,12 @@ public:
         cmd_subscriber_ = this->create_subscription<std_msgs::msg::Int16>(
             "/target_number", 10,
             std::bind(&GoGoGoNode::cmd_callback, this, std::placeholders::_1));
-            
+
+        // 目标点订阅：停止锁存后，收到停止之后发布的新目标视为明确的新任务授权
+        goal_subscription_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+            "/goal_pose", 10,
+            std::bind(&GoGoGoNode::goal_callback, this, std::placeholders::_1));
+
         // 速度指令发布
         mpc_velocity_publisher_ = this->create_publisher<std_msgs::msg::Int16MultiArray>("/target_pos", 10);
         
@@ -104,8 +109,11 @@ public:
 
         // 初始化速度限制与状态
         prev_cmd_ = Eigen::Vector2d::Zero();
-        goal_reached_ = false;
-        
+        goal_reached_ = false;            // 任务完成（到达目标）状态
+        manual_stop_latched_ = false;     // 人工停止锁存状态
+        stop_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+        last_yaw_ = 0.0;
+
         RCLCPP_INFO(this->get_logger(), "GoGoGo is running, it is listening to Odometry and planned_path topics.");
     }
 
@@ -122,21 +130,61 @@ private:
         goal_publisher_->publish(std::move(goal_msg));
         RCLCPP_INFO(this->get_logger(), "Published goal: (%.2f, %.2f)", x, y);
     }
+    // ===== 人工停止 / 任务授权辅助函数 =====
+    // 解除人工停止锁存，允许执行新任务（仅在人工停止锁存生效时改变状态）
+    void releaseManualStop(const char* reason) {
+        if (!manual_stop_latched_) {
+            return;
+        }
+        manual_stop_latched_ = false;
+        goal_reached_ = false;  // 许可执行新任务，清除到达标志
+        prev_cmd_ = Eigen::Vector2d::Zero();
+        RCLCPP_INFO(this->get_logger(), "Manual stop released: %s", reason);
+    }
+
+    // 判断消息时间戳是否晚于最近一次人工停止时刻（用于识别停止后的新任务/拒绝旧消息）
+    bool isNewerThanStop(const builtin_interfaces::msg::Time& stamp) const {
+        if (stop_time_.nanoseconds() <= 0) {
+            return true;  // 尚未发生过人工停止
+        }
+        if (stamp.sec == 0 && stamp.nanosec == 0) {
+            return false;  // 无有效时间戳，停止后一律视为旧消息
+        }
+        return rclcpp::Time(stamp) > stop_time_;
+    }
+
+    // ===== 目标点回调：停止锁存后，停止之后发布的新目标视为明确的新任务授权 =====
+    void goal_callback(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+        if (!manual_stop_latched_) {
+            return;
+        }
+        if (isNewerThanStop(msg->header.stamp)) {
+            releaseManualStop("new goal published after stop");
+        }
+    }
+
     // ===== 命令回调函数 =====
     void cmd_callback(const std_msgs::msg::Int16::SharedPtr msg) {
         switch(msg->data) {
             case 0:
-                RCLCPP_INFO(this->get_logger(), "Received command 0: Stop moving");
-                goal_reached_ = true;
+                RCLCPP_INFO(this->get_logger(), "Received command 0: Stop moving (manual stop latched)");
+                // 人工停止与任务完成是两个独立状态：
+                // 人工停止使用独立锁存标志，不会被旧轨迹消息解除
+                manual_stop_latched_ = true;
+                stop_time_ = this->now();
+                goal_reached_ = false;
                 prev_cmd_ = Eigen::Vector2d::Zero();
-                // 清空轨迹，表示当前任务已完成
+                // 清空当前轨迹
                 traj_matrix_ = Eigen::MatrixXd(0, 4);
                 last_traj_index_ = 0;
                 last_cmd_ = 0;  // 更新最后命令
+                // 立即发布零速度，不等下一次里程计回调
+                sendVelocityCommand(Eigen::Vector2d::Zero(), last_yaw_);
                 break;
-                
+
             case 1:
                 RCLCPP_INFO(this->get_logger(), "Received command 1: Return to origin point");
+                releaseManualStop("command 1");
                 if (!goal_reached_ || last_cmd_ != 1) {
                     publishGoal(origin_x_, origin_y_);
                 }
@@ -144,9 +192,10 @@ private:
                     last_cmd_ = 1;  // 更新最后命令
                 }
                 break;
-      
+
             case 2:
                 RCLCPP_INFO(this->get_logger(), "Received command 2: Go to sign point");
+                releaseManualStop("command 2");
                 if (!goal_reached_ || last_cmd_ != 2) {
                     publishGoal(sign_x_, sign_y_);
                 }
@@ -156,6 +205,7 @@ private:
                 break;
             case 3:
                 RCLCPP_INFO(this->get_logger(), "Received command 3: Go to left patrol point");
+                releaseManualStop("command 3");
                 if (!goal_reached_ || last_cmd_ != 3) {
                     publishGoal(left_patrol_x_, left_patrol_y_);
                 }
@@ -165,6 +215,7 @@ private:
                 break;
             case 4:
                 RCLCPP_INFO(this->get_logger(), "Received command 4: Go to right patrol point");
+                releaseManualStop("command 4");
                 // RCLCPP_INFO(this->get_logger(), "Current goal_reached status: %s", goal_reached_ ? "true" : "false");
                 if (!goal_reached_ || last_cmd_ != 4) {
                     publishGoal(right_patrol_x_, right_patrol_y_);
@@ -175,15 +226,17 @@ private:
                 break;
             case 5:
                 RCLCPP_INFO(this->get_logger(), "Received command 5: Go to back patrol point ");
+                releaseManualStop("command 5");
                 if (!goal_reached_ || last_cmd_ != 5) {
                     publishGoal(back_patrol_x_, back_patrol_y_);
                 }
                 if (traj_matrix_.rows() != 0) {
                     last_cmd_ = 5;  // 更新最后命令
                 }
-                break;   
+                break;
             case 6:
                 RCLCPP_INFO(this->get_logger(), "Received command 6: Go to front patrol point");
+                releaseManualStop("command 6");
                 if (!goal_reached_ || last_cmd_ != 6) {
                     publishGoal(front_patrol_x_, front_patrol_y_);
                     // goal_reached_ = false;  // 重置到达状态
@@ -193,7 +246,7 @@ private:
                     last_cmd_ = 6;  // 更新最后命令
                 }
                 break;
-            
+
             case 7:
                 // if (last_cmd_ != 7) {
                 //     RCLCPP_INFO(this->get_logger(), "Received command 7: test");
@@ -332,18 +385,14 @@ private:
           
         Eigen::Vector3d current_pos(x, y, yaw);
         Eigen::Vector3d current_vel(vx, vy, wyaw);
-        
-        // 如果之前已经判定到达目标，持续发布零速度并不再执行MPC
-        if (goal_reached_) {
-            // auto velocity_msg = geometry_msgs::msg::Twist();
-            // velocity_msg.linear.x = 0.0;
-            // velocity_msg.linear.y = 0.0;
-            // velocity_msg.linear.z = 0.0;
-            // velocity_msg.angular.x = 0.0;
-            // velocity_msg.angular.y = 0.0;
-            // velocity_msg.angular.z = 0.0;
-            // mpc_velocity_publisher_->publish(velocity_msg);
-            
+
+        // 记录最近一次航向，供停止指令立即发送零速度使用
+        last_yaw_ = yaw;
+
+        // 人工停止锁存或任务完成：持续发布零速度并不再执行MPC
+        // （人工停止与到达目标是两个独立状态，前者只能由明确的新任务授权解除）
+        if (manual_stop_latched_ || goal_reached_) {
+            prev_cmd_ = Eigen::Vector2d::Zero();
             // 发送零速度给底层控制（车体坐标系）
             sendVelocityCommand(Eigen::Vector2d::Zero(), yaw);
             return;
@@ -765,6 +814,19 @@ private:
     
     void process_path(const nav_msgs::msg::Path::SharedPtr path_msg)
     {
+        // 人工停止锁存期间拒绝旧路径消息，不改变停止/到达状态
+        if (manual_stop_latched_) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500,
+                                 "Manual stop latched: ignoring path message");
+            return;
+        }
+        // 拒绝人工停止之前生成、延迟到达的旧路径消息
+        if (!isNewerThanStop(path_msg->header.stamp)) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500,
+                                 "Ignoring stale path message generated before manual stop");
+            return;
+        }
+
         size_t num_points = path_msg->poses.size();
         path_matrix_ = Eigen::MatrixXd(num_points, 2);  
         
@@ -793,7 +855,22 @@ private:
 
 
     void process_traj(const trajectory_msgs::msg::MultiDOFJointTrajectory::SharedPtr traj_msg)
-    { 
+    {
+        // 人工停止锁存期间拒绝所有轨迹消息（包括旧轨迹延迟到达），
+        // 只有通过新目标/新指令解除锁存后才会接收轨迹
+        if (manual_stop_latched_) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500,
+                                 "Manual stop latched: rejecting trajectory (%zu points)",
+                                 traj_msg->points.size());
+            return;
+        }
+        // 拒绝人工停止之前生成、延迟到达的旧轨迹，避免机器人重新运动
+        if (!isNewerThanStop(traj_msg->header.stamp)) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500,
+                                 "Ignoring stale trajectory generated before manual stop");
+            return;
+        }
+
         // 处理空轨迹
         size_t num_points = traj_msg->points.size();
         if (num_points == 0) {
@@ -880,7 +957,10 @@ private:
     Eigen::Vector2d prev_cmd_; // 上一次发布的线速度 (vx, vy)
     double max_lin_speed_;     // 最大线速度 (m/s)
     double max_lin_accel_;     // 最大线加速度 (m/s^2)
-    bool goal_reached_;
+    bool goal_reached_;            // 任务完成（到达目标）状态
+    bool manual_stop_latched_;     // 人工停止锁存状态（只能由明确的新任务授权解除）
+    rclcpp::Time stop_time_;       // 最近一次人工停止时刻，用于区分旧消息与新任务消息
+    double last_yaw_;              // 最近一次里程计航向（弧度）
 
     // 预设大符坐标 
     double sign_x_;
@@ -904,7 +984,8 @@ private:
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_subscription_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_subscription_;
     rclcpp::Subscription<trajectory_msgs::msg::MultiDOFJointTrajectory>::SharedPtr traj_subscription_;
-    rclcpp::Subscription<std_msgs::msg::Int16>::SharedPtr cmd_subscriber_;  
+    rclcpp::Subscription<std_msgs::msg::Int16>::SharedPtr cmd_subscriber_;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_subscription_;
 
     // 添加成员变量用于跟踪上次索引
     int last_traj_index_ = 0;

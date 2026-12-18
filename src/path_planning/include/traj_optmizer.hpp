@@ -63,7 +63,13 @@ private:
     
 public:
     // planning
-    std::vector<Sample> Planning(std::vector<Eigen::Vector2d> path, std::vector<SafeTravelCorridor2D::Polyhedron2D>& corridors){
+    // initialPoint/initialVel：机器人当前真实起点位置与速度（均为栅格坐标、栅格/s），
+    // 用于重规划时承接机器人当前运动状态；maxVelocity 为最大速度上限（栅格/s）
+    std::vector<Sample> Planning(const std::vector<Eigen::Vector2d>& path,
+                                 std::vector<SafeTravelCorridor2D::Polyhedron2D>& corridors,
+                                 const Eigen::Vector2d& initialPoint,
+                                 const Eigen::Vector2d& initialVel,
+                                 const double& maxVelocity = 0.5){
         if (path.size() < 2 || corridors.empty()) {
             return {};
         }
@@ -75,8 +81,13 @@ public:
         const double targetPieces = std::clamp(static_cast<double>(corridors.size()) * 1.5, 8.0, 80.0);
         const double adaptiveLengthPerPiece = std::max(pathLength / targetPieces, 1.0);
 
- 
-        setup(1.0, path[0], path.back(), corridors, adaptiveLengthPerPiece, 0.5, 2, 1.0, 100.0, 100.0);
+        // 起点速度不能超过速度上限，否则速度惩罚项会与硬边界条件冲突
+        Eigen::Vector2d startVel = initialVel;
+        if (maxVelocity > 0.0 && startVel.norm() > maxVelocity) {
+            startVel = startVel.normalized() * maxVelocity;
+        }
+
+        setup(1.0, initialPoint, path.back(), corridors, adaptiveLengthPerPiece, 0.5, 2, maxVelocity, 100.0, 100.0, startVel);
         minco.setConditions(headPVA, tailPVA, pieceN);
         Trajectory<5> traj;
         optimize(traj);
@@ -99,9 +110,9 @@ public:
             Eigen::Vector2d position = traj.getPos(t);
             Eigen::Vector2d velocity = traj.getVel(t);
             
-            // 限制速度不超过最大速度
-            if (velocity.norm() > 0.1) {
-                velocity = velocity.normalized() * 0.1;
+            // 限制速度不超过最大速度（栅格/s，与 maxVelocity 参数同量纲）
+            if (maxVelocity > 0.0 && velocity.norm() > maxVelocity) {
+                velocity = velocity.normalized() * maxVelocity;
             }
             
             Sample s;
@@ -126,13 +137,17 @@ public:
                       const int &integralResolution,
                       const double &maxVelocity,
                       const double &positionWeight,
-                      const double &velocityWeight)
+                      const double &velocityWeight,
+                      const Eigen::Vector2d &initialVelocity = Eigen::Vector2d::Zero())
     {
         rho = timeWeight;
         headPVA.setZero();
         tailPVA.setZero();
         headPVA.col(0) = initialPoint;
         tailPVA.col(0) = terminalPoint;
+        // 承接机器人当前运动状态：起点速度取当前实际速度（栅格/s），
+        // 起点加速度无测量暂置零；终点速度/加速度保持为 0（目标处静止停车）
+        headPVA.col(1) = initialVelocity;
 
         safecorridors = safeCorridor;
         polyN = safeCorridor.size();
@@ -158,6 +173,8 @@ public:
         penaltyWt(1) = velocityWeight;
         // Keep initial time allocation consistent with velocity limits.
         allocSpeed = std::max(3.0 * maxVelocity, 1.0e-3);
+        // 若机器人当前速度高于参考速度，避免首段初始时间分配过短导致初值质量差
+        allocSpeed = std::max(allocSpeed, initialVelocity.norm());
 
         // 创建初始路径
         getShortestPath(initialPoint, terminalPoint, vPolytopes, smoothEps, shortPath);

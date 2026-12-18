@@ -48,6 +48,7 @@ find_package(visualization_msgs REQUIRED)
 find_package(trajectory_msgs REQUIRED)
 find_package(Eigen3 REQUIRED) 
 find_package(PCL REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 
 ament_auto_find_build_dependencies()
 
@@ -114,6 +115,7 @@ ament_target_dependencies(path_planning_node
   tf2_geometry_msgs
   visualization_msgs
   trajectory_msgs
+  ament_index_cpp
 )
 
 target_link_libraries(path_planning_node
@@ -162,6 +164,20 @@ install(DIRECTORY launch/
 install(DIRECTORY config/
   DESTINATION share/${PROJECT_NAME}/config
 )
+
+# 安装全局 PCD 地图（当前仓库在 small_point_lio/pcd，兼容旧布局 path_planning/pcd）
+# 解析软链接真实路径，确保仿真工作空间软链接时仍指向仓库内的 PCD
+get_filename_component(PP_REAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}" REALPATH)
+if(EXISTS ${PP_REAL_SRC}/pcd/RMUC2026.pcd)
+  set(PCD_INSTALL_DIR ${PP_REAL_SRC}/pcd/)
+elseif(EXISTS ${PP_REAL_SRC}/../small_point_lio/pcd/RMUC2026.pcd)
+  set(PCD_INSTALL_DIR ${PP_REAL_SRC}/../small_point_lio/pcd/)
+endif()
+if(PCD_INSTALL_DIR)
+  install(DIRECTORY ${PCD_INSTALL_DIR}
+    DESTINATION share/${PROJECT_NAME}/pcd
+  )
+endif()
 
 # 导出
 ament_export_include_directories(include)

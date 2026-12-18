@@ -7,6 +7,7 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include "trajectory_msgs/msg/multi_dof_joint_trajectory.hpp"
 #include <cmath>
+#include <fstream>
 #include <tf2/LinearMath/Quaternion.hpp>  // 添加用于创建四元数的头文件
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>  // 添加tf2转换头文件
 
@@ -24,6 +25,7 @@ PathPlanningNode::PathPlanningNode() : Node("path_planning_node") {
     this->declare_parameter<int>("map_size_x");
     this->declare_parameter<int>("map_size_y");
     this->declare_parameter<bool>("enable_load_global_map_from_pcd");  // 默认为false
+    this->declare_parameter<double>("max_linear_speed");               // 最大线速度 (m/s)
 
     this->get_parameter("odom_to_map_x", odom_to_map_x);
     this->get_parameter("odom_to_map_y", odom_to_map_y);
@@ -38,6 +40,7 @@ PathPlanningNode::PathPlanningNode() : Node("path_planning_node") {
     this->get_parameter("map_size_x", map_size_x_);
     this->get_parameter("map_size_y", map_size_y_);
     this->get_parameter("enable_load_global_map_from_pcd", enable_load_global_map_from_pcd);
+    this->get_parameter("max_linear_speed", max_linear_speed_);
 
     // 初始化TF2相关
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(this->get_clock());
@@ -151,7 +154,22 @@ void PathPlanningNode::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr
     // 将odom坐标系下的位置转换到map坐标系
     double raw_x = msg->pose.pose.position.x + odom_to_map_x;
     double raw_y = msg->pose.pose.position.y + odom_to_map_y;
-    
+
+    // 保存连续栅格坐标（不截断），重规划时作为轨迹的真实起点，
+    // 避免整数截断和障碍物吸附带来的起点偏差
+    current_pos_grid_ = Eigen::Vector2d(raw_x * resolution, raw_y * resolution);
+
+    // 保存当前速度：/Odometry 中的线速度在 odom 世界系下，
+    // 先按 odom->map 的 yaw 旋转到 map 系，再换算成 栅格/s
+    const double c = std::cos(odom_to_map_yaw);
+    const double s = std::sin(odom_to_map_yaw);
+    const double vx_odom = msg->twist.twist.linear.x;
+    const double vy_odom = msg->twist.twist.linear.y;
+    current_vel_grid_ = Eigen::Vector2d(c * vx_odom - s * vy_odom,
+                                        s * vx_odom + c * vy_odom) * resolution;
+    last_odom_time_ = this->now();
+    has_odom_ = true;
+
     // 转换为栅格坐标
     int grid_x = static_cast<int>(raw_x * resolution);
     int grid_y = static_cast<int>(raw_y * resolution);
@@ -416,7 +434,30 @@ void PathPlanningNode::planPath(const MapNode& start, const MapNode& goal) {
         // 发布安全走廊可视化
         publishCorridors(corridors);
 
-        auto traj = trajopt->Planning(path,corridors);
+        // 组装轨迹优化的起点状态：优先使用最新里程计（连续位置 + 当前速度），
+        // 使新轨迹承接机器人正在执行的旧轨迹运动状态
+        Eigen::Vector2d init_pos(sx, sy);
+        Eigen::Vector2d init_vel = Eigen::Vector2d::Zero();
+        const double kOdomTimeoutSec = 0.2;
+        if (has_odom_ && (this->now() - last_odom_time_).seconds() < kOdomTimeoutSec) {
+            init_pos = current_pos_grid_;
+            init_vel = current_vel_grid_;
+        } else {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                                 "Odometry unavailable or stale, replanning with zero initial velocity");
+        }
+
+        // 起点必须位于首个安全走廊内，否则回退到路径首点并清零速度，避免位置与速度不匹配
+        if (!corridors.front().contains(init_pos)) {
+            RCLCPP_WARN(this->get_logger(),
+                        "Initial point (%.2f, %.2f) outside first corridor, fallback to path start (%.2f, %.2f)",
+                        init_pos.x(), init_pos.y(), path.front().x(), path.front().y());
+            init_pos = path.front();
+            init_vel = Eigen::Vector2d::Zero();
+        }
+
+        const double max_vel_grid = max_linear_speed_ * resolution;  // m/s -> 栅格/s
+        auto traj = trajopt->Planning(path, corridors, init_pos, init_vel, max_vel_grid);
 
         // 发布简化后的路径/轨迹可视化（traj 现在包含位置+速度+时间）
         publishTraj(traj);
@@ -624,11 +665,32 @@ void PathPlanningNode::loadGlobalMapFromPCD(){
     // 加载PCD文件
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>);
 
-    // 优先从已安装/共享目录加载包资源；如果找不到则回退到相对路径
+    // 优先从 small_point_lio 包加载；若该包未安装（如纯仿真工作空间），
+    // 再回退到 path_planning 包自带的 pcd 目录
     std::string pcd_file_path;
-    auto share_dir = ament_index_cpp::get_package_share_directory("small_point_lio");
-    pcd_file_path = share_dir + "/pcd/RMUC2026.pcd";
-     
+    const std::vector<std::pair<std::string, std::string>> pcd_candidates = {
+        {"small_point_lio", "pcd/RMUC2026.pcd"},
+        {"path_planning", "pcd/RMUC2026.pcd"},
+    };
+    for (const auto& [pkg, rel_path] : pcd_candidates) {
+        try {
+            std::string candidate = ament_index_cpp::get_package_share_directory(pkg) + "/" + rel_path;
+            std::ifstream f(candidate);
+            if (f.good()) {
+                pcd_file_path = candidate;
+                break;
+            }
+        } catch (const std::exception&) {
+            // 该包未安装，尝试下一个候选路径
+        }
+    }
+    if (pcd_file_path.empty()) {
+        RCLCPP_ERROR(this->get_logger(),
+                     "Couldn't find RMUC2026.pcd in small_point_lio or path_planning share directories");
+        return;
+    }
+    RCLCPP_INFO(this->get_logger(), "Loading PCD file: %s", pcd_file_path.c_str());
+
     if (pcl::io::loadPCDFile<pcl::PointXYZ>(pcd_file_path, *cloud) == -1) {
         RCLCPP_ERROR(this->get_logger(), "Couldn't read file %s", pcd_file_path.c_str());
         return;

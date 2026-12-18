@@ -13,3 +13,4 @@ path_planning_node:
     map_size_x: 280
     map_size_y: 150
     enable_load_global_map_from_pcd: true
+    max_linear_speed: 0.7

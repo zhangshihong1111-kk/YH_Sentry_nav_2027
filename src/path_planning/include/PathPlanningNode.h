@@ -89,9 +89,16 @@ private:
     std::unique_ptr<AStar> astar_;
 
     // 地图相关
-    MapNode current_position_;                               // 起点
+    MapNode current_position_;                               // 起点（A* 使用的整数栅格起点）
     float resolution = 10;                                   // 分辨率即放大倍数
     double odom_to_map_x, odom_to_map_y, odom_to_map_yaw;     // odom->map变换参数
+
+    // 机器人当前运动状态（用于重规划时承接当前运动状态）
+    Eigen::Vector2d current_pos_grid_{0.0, 0.0};             // 连续栅格坐标（不截断）
+    Eigen::Vector2d current_vel_grid_{0.0, 0.0};             // 当前速度（栅格/s）
+    rclcpp::Time last_odom_time_{0, 0, RCL_ROS_TIME};        // 最近一次里程计回调时间
+    bool has_odom_ = false;                                  // 是否收到过里程计
+    double max_linear_speed_;                                // 最大线速度 (m/s)
     double maptransform_x_, maptransform_y_;     // globalmap->pointcloudmap的平移对齐微调
     int grid_radius_;                                     // GridMap膨胀/保存区域半径
     int map_size_x_ ;                                    // GridMap 宽（格子数）
