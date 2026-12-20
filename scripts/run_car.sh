@@ -20,8 +20,12 @@ else
   echo "[run_car] 未找到 /opt/ros/humble 或 /opt/ros/jazzy，请先安装 ROS2" >&2
   exit 1
 fi
+# ROS 的 setup.bash 会引用未定义变量（如 AMENT_TRACE_SETUP_FILES），
+# source 时临时关闭 nounset（set -u），否则会报“未绑定的变量”
+set +u
 # shellcheck disable=SC1090
 source "/opt/ros/${ROS_DISTRO_HERE}/setup.bash"
+set -u
 echo "[run_car] ROS2 发行版: ${ROS_DISTRO_HERE}"
 
 BUILD=1
@@ -33,12 +37,25 @@ fi
 cd "${REPO_DIR}"
 
 if [ "${BUILD}" = "1" ]; then
+  # 首次运行或缺少依赖包时，自动补齐编译雷达驱动和 Point-LIO
+  if [ ! -d "${REPO_DIR}/install/livox_ros_driver2" ]; then
+    echo "[run_car] install 中缺少 livox_ros_driver2，首次编译该包 ..."
+    colcon build --packages-select livox_ros_driver2 \
+      --cmake-args -DROS_EDITION=ROS2 -DHUMBLE_ROS="${ROS_DISTRO_HERE}"
+  fi
+  if [ ! -d "${REPO_DIR}/install/small_point_lio" ]; then
+    echo "[run_car] install 中缺少 small_point_lio，首次编译该包 ..."
+    colcon build --packages-select small_point_lio
+  fi
+
   echo "[run_car] 开始增量编译 path_planning / go_go_go / nav_bringup ..."
   colcon build --packages-select path_planning go_go_go nav_bringup
 fi
 
+set +u
 # shellcheck disable=SC1091
 source "${REPO_DIR}/install/setup.bash"
+set -u
 
 LOG_DIR="${HOME}/nav_test_logs/$(date +%Y%m%d_%H%M%S)"
 mkdir -p "${LOG_DIR}"
